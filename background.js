@@ -8,6 +8,7 @@ const BASES = [
 ];
 const POLARIS_ORIGINS = new Set(BASES.map(base => new URL(base).origin));
 const CTX = "1.1033.0.0.1";
+const POLARIS_COPY_COUNT = /\bavailable(?:\s+copies?)?\s*[:\-]?\s*(?:\(\s*)?(\d+)\s*(?:\(\s*)?(?:\/|of)\s*(\d+)\s*\)?/i;
 const cache = new Map();
 const inFlight = new Map();
 let polarisQueue = Promise.resolve();
@@ -102,20 +103,18 @@ async function lookupPolaris(q) {
         if (!granted) continue;
       }
       const catalogUrl = makeSearchUrl(q, base, "title");
-      let page = parsePolarisPage(await get(catalogUrl), q, base);
+      let html = await get(catalogUrl);
       try {
         // The results fragment relies on the search established by the deep link.
         const fragment = await get(`${base}/search/components/ajaxResults.aspx?page=1&hpp=10&_=${Date.now()}`);
-        const parsed = parsePolarisPage(fragment, q, base);
-        if (parsed.recognized && (!page.recognized || parsed.records.length > page.records.length)) page = parsed;
+        if (fragment && fragment.length > 100) html = fragment;
       } catch (_) {}
-      if (!page.recognized) throw new Error("Could not read the Polaris search results");
 
-      let records = page.records;
+      let records = parsePolarisRecords(html, q, base);
       if (!records.length && q.isbn) {
         try {
           const isbnUrl = makeSearchUrl(q, base, "isbn");
-          records = parsePolarisPage(await get(isbnUrl), q, base).records;
+          records = parsePolarisRecords(await get(isbnUrl), q, base);
         } catch (_) {}
       }
 
@@ -177,6 +176,12 @@ function stripTags(s) {
   return decodeEntities((s || "").replace(/<script[\s\S]*?<\/script>/gi," ").replace(/<style[\s\S]*?<\/style>/gi," ")
     .replace(/<[^>]+>/g," ")).replace(/\s+/g," ").trim();
 }
+
+function attributeText(html) {
+  const attributes = /\b(?:alt|title|src|class|aria-label)\s*=\s*["']([^"']+)["']/gi;
+  return [...html.matchAll(attributes)].map(match => decodeEntities(match[1])).join(" ");
+}
+
 function elementMeta(el) {
   if (!el) return "";
   const bits = [el.textContent || "", el.id || "", el.className || ""];
@@ -195,12 +200,30 @@ function cleanText(s) {
   return decodeEntities(s || "").replace(/\s+/g, " ").trim();
 }
 
+function polarisTitleCore(value) {
+  return (value || "").toLowerCase().normalize("NFKD").replace(/[’']/g, "")
+    .replace(/[^a-z0-9]+/g, " ").replace(/\b(a|an|the)\b/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function polarisTitleMatches(actual, expected) {
+  const title = polarisTitleCore(actual);
+  const wanted = polarisTitleCore(expected);
+  return Boolean(title && wanted) && (title.includes(wanted) || wanted.includes(title));
+}
+
+function polarisRecordMatches(text, book) {
+  const isbn = (book.isbn || "").replace(/[^0-9X]/gi, "").toUpperCase();
+  if (isbn && text.replace(/[^0-9X]/gi, "").toUpperCase().includes(isbn)) return true;
+  const wanted = polarisTitleCore(book.title);
+  return Boolean(wanted) && polarisTitleCore(text).includes(wanted);
+}
+
 function parseAvailability(text) {
   const t = cleanText(text);
   const patterns = [
     // Polaris search results: "Available copies: 2 (of 5)"
     // Other records:          "Available (0 of 3)" / "Available copies (0 of 5)"
-    /\bavailable(?:\s+copies?)?\s*[:\-]?\s*(?:\(\s*)?(\d+)\s*(?:\(\s*)?(?:\/|of)\s*(\d+)\s*\)?/i,
+    POLARIS_COPY_COUNT,
     /\b(\d+)\s+(?:copies?|items?)\s+available\s+(?:of|out of)\s+(\d+)/i,
     /\b(\d+)\s+(?:of|out of)\s+(\d+)\s+(?:copies?|items?)\s+available/i,
     /\b(\d+)\s+available\s*(?:\/|of)\s*(\d+)/i
@@ -231,8 +254,9 @@ function parseHolds(text) {
   return null;
 }
 
-function detectFormat(card, text) {
-  const meta = cleanText(text + " " + elementMeta(card)).toLowerCase();
+function detectFormat(result, text) {
+  const attributes = typeof result === "string" ? attributeText(result) : elementMeta(result);
+  const meta = cleanText(text + " " + attributes).toLowerCase();
 
   if (/\blarge\s*print\b|thorndike\s+press/.test(meta)) return "Large Print";
   if (/\beaudiobook\b|e-audiobook|electronic audiobook|downloadable audiobook|digital audiobook/.test(meta)) return "eAudiobook";
@@ -308,57 +332,87 @@ function actionUrlsFromElement(el, base) {
   return urls.filter(x => !seen.has(x.url) && seen.add(x.url));
 }
 
-function polarisResultCard(seed, seeds, body) {
-  let card = seed;
-  for (let parent = seed.parentElement; parent && parent !== body; parent = parent.parentElement) {
-    if (parent.textContent.length > 12000 || seeds.some(other => other !== seed && parent.contains(other))) break;
-    card = parent;
-    if (card.matches("article, li, tr, [role='listitem'], .nsm-brief") &&
-        /\b(?:availab\w+|author|hold|display)\b/i.test(card.textContent)) break;
+function extractPolarisResultElements(html, book) {
+  if (typeof DOMParser === "undefined") return [];
+  let doc;
+  try {
+    doc = new DOMParser().parseFromString(html || "", "text/html");
+  } catch (_) {
+    return [];
   }
-  return card;
+  const candidates = new Set();
+  const titleGroups = [...doc.querySelectorAll(".nsm-brief-primary-title-group")];
+  const seeds = titleGroups.length ? titleGroups : [...doc.querySelectorAll("a")];
+  for (const seed of seeds) {
+    const anchor = seed.matches("a") ? seed : seed.querySelector("a.nsm-brief-action-link, a");
+    if (!polarisTitleMatches(cleanText(anchor?.textContent || seed.textContent), book.title)) continue;
+
+    let best = null;
+    let el = seed;
+    for (let depth = 0; el && depth < 14; depth++, el = el.parentElement) {
+      const groups = el.querySelectorAll(".nsm-brief-primary-title-group");
+      const titles = groups.length ? groups : el.querySelectorAll("a");
+      const matching = [...titles].filter(title => polarisTitleMatches(title.textContent, book.title));
+      if (matching.length > 1) break;
+      const text = cleanText(el.textContent);
+      if (text.length >= 12000) continue;
+      if (/full\s+display|place\s+hold|publishing|published|owner\s+holds?|requests?|availability/i.test(text)) best = el;
+      if (POLARIS_COPY_COUNT.test(text)) {
+        best = el;
+        break;
+      }
+    }
+    if (best) candidates.add(best);
+  }
+  const elements = [...candidates];
+  return elements.filter(el => !elements.some(other => other !== el && el.contains(other)));
 }
 
-function parsePolarisPage(html, q, base) {
-  const doc = new DOMParser().parseFromString(html || "", "text/html");
-  const groups = [...doc.querySelectorAll(".nsm-brief-primary-title-group")];
-  const seeds = groups.length ? groups : [...doc.querySelectorAll('a[href*="title.aspx" i], a[itemprop="name"]')]
-    .filter(anchor => {
-      const title = cleanText(anchor.textContent);
-      return title && !/^(?:full display|view (?:title|details)|more information)$/i.test(title);
-    });
+function splitPolarisResultChunks(html) {
+  // Older result fragments sometimes lack a recognizable title group.
+  const hasRecordFields = chunk => /available|requests|owner holds|full display|place hold/i.test(chunk);
+  const chunks = html.split(/(?=<(?:div|li|tr)[^>]+(?:class|id)=["'][^"']*(?:nsm-brief|brief-primary|brief|searchresult|search-result|result-item|bib-result)[^"']*["'])/i)
+    .filter(hasRecordFields);
+  if (chunks.length > 1) return chunks;
+  const numbered = html.split(/(?=(?:^|>)\s*(?:<[^>]+>\s*)*\d+\.\s*(?:<[^>]+>\s*)*<a\b)/i).filter(hasRecordFields);
+  return numbered.length ? numbered : [html];
+}
+
+function parsePolarisRecords(html, book, base) {
+  const empty = /\bno (?:titles|results|matches|records) (?:were )?found\b|\b0 (?:results|matches)\b|\byour search.*no results\b/i;
+  if (empty.test(stripTags(html))) return [];
+
   const records = [];
-  const seen = new Set();
-  for (const seed of seeds) {
-    const anchor = seed.matches("a") ? seed : seed.querySelector("a.nsm-brief-action-link") || seed.querySelector("a");
-    const [title, responsibility] = cleanText(anchor?.textContent || seed.textContent).split(/\s+\/\s+/, 2);
-    if (!titleMatches(title, q.title) && !q.isbn) continue;
-    const card = polarisResultCard(seed, seeds, doc.body);
-    if (seen.has(card)) continue;
-    const text = cleanText(card.textContent);
-    const authors = [
-      ...card.querySelectorAll('[class*="primary-author" i], [itemprop="author"], a[href*="by=AU" i]')
-    ].map(el => cleanText(el.textContent).replace(/^author\s*:\s*/i, ""));
-    if (responsibility) authors.push(...responsibility.split(/\s*;\s*|\s+and\s+/i).map(name => name.replace(/^(?:written )?by\s+/i, "")));
-    const isbnFields = [...card.querySelectorAll('[itemprop="isbn"]')].map(el => el.getAttribute("content") || el.textContent);
-    for (const match of text.matchAll(/\bISBN(?:-?1[03])?\s*:?\s*((?:97[89](?:[ -]?\d){10}|\d(?:[ -]?\d){8}[ -]?[\dX]))\b/gi)) {
-      isbnFields.push(match[1]);
-    }
-    const sameEdition = isbnFields.some(isbn => isbnMatches(isbn, q.isbn));
-    const statedAuthors = authors.filter(Boolean);
-    if (!sameEdition && (!titleMatches(title, q.title) ||
-        (q.author && statedAuthors.length && !statedAuthors.some(author => authorMatches(author, q.author))))) continue;
-    seen.add(card);
-    const {available, total} = parseAvailability(text);
+  for (const el of extractPolarisResultElements(html, book)) {
+    const text = cleanText(el.textContent);
+    if (!polarisRecordMatches(text, book)) continue;
     records.push({
-      format: detectFormat(card, text),
-      available, total,
+      format: detectFormat(el, text),
+      ...parseAvailability(text),
       holds: parseHolds(text),
-      urls: actionUrlsFromElement(card, base)
+      urls: actionUrlsFromElement(el, base)
     });
   }
-  const empty = /\bno (?:titles|results|matches|records) (?:were )?found\b|\b0 (?:results|matches)\b|\byour search returned no results\b/i.test(stripTags(html));
-  return {recognized: seeds.length > 0 || empty, records};
+  if (records.length) return records;
+
+  for (const chunk of splitPolarisResultChunks(html)) {
+    const text = stripTags(chunk);
+    if (!polarisRecordMatches(text, book)) continue;
+    const urls = [];
+    for (const [, value] of chunk.matchAll(/(?:href|data-href|data-url)\s*=\s*["']([^"']+)["']/gi)) {
+      const url = absolutePolarisUrl(value, base);
+      if (!url) continue;
+      const kind = /avail|holding|item/i.test(value) ? "availability" : /title|display|bib/i.test(value) ? "detail" : "other";
+      urls.push({url, kind});
+    }
+    records.push({
+      format: detectFormat(chunk, text),
+      ...parseAvailability(text),
+      holds: parseHolds(text),
+      urls
+    });
+  }
+  return records;
 }
 
 function availabilityFromAnyHtml(html) {

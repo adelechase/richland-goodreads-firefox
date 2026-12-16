@@ -35,35 +35,58 @@ test("book matching distinguishes similar titles and recognizes authority headin
   assert.equal(run('isbnMatches("0307740919", "978-0-307-74091-5")'), true);
 });
 
-test("Polaris matches the author on the result and preserves unknown holds", () => {
-  const {context, run} = loadBackground({book});
-  context.DOMParser = class {
-    parseFromString(author) {
-      const body = {};
-      const card = {
-        textContent: `Home ${author} Available 2 of 3`,
-        parentElement: body,
-        matches: () => false,
-        contains: () => true,
-        querySelectorAll(selector) {
-          return selector.includes("primary-author") ? [{textContent: author}] : [];
-        }
-      };
-      const seed = {
-        textContent: "Home",
-        parentElement: card,
-        matches: () => false,
-        querySelector: () => ({textContent: "Home"})
-      };
-      return {body, querySelectorAll: () => [seed]};
+test("Polaris reads physical formats from the legacy results fragment", async () => {
+  const requests = [];
+  const fragment = `<div>10 results</div><div class="brief-result">
+    <div>Home : a large print edition</div><div>Morrison, Toni.</div>
+    <div>Available copies: 2 (of 3)</div></div>`;
+  const {run} = loadBackground({
+    book,
+    mockGet: async url => {
+      const request = new URL(url);
+      requests.push(request);
+      if (request.pathname.endsWith("/searchresults.aspx")) return "<main>Loading results</main>";
+      if (request.pathname.endsWith("/ajaxResults.aspx")) return fragment;
+      throw new Error("Unexpected Polaris request");
     }
-  };
-  assert.equal(run('parsePolarisPage("Marilynne Robinson", book, BASES[0]).records.length'), 0);
-  const result = run('parsePolarisPage("Morrison, Toni, 1931-2019", book, BASES[0]).records[0]');
-  assert.equal(result.available, 2);
-  assert.equal(result.total, 3);
-  assert.equal(result.holds, null);
+  });
+  run("get = mockGet");
+  const result = await run("searchPolaris(book)");
+  assert.equal(result.formats.length, 1);
+  const [row] = result.formats;
+  assert.equal(row.format, "Large Print");
+  assert.equal(row.available, 2);
+  assert.equal(row.total, 3);
+  assert.equal(row.holds, null);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].searchParams.get("by"), "TI");
+  assert.ok(requests[1].pathname.endsWith("/ajaxResults.aspx"));
   assert.equal(run('aggregateFormats([{format: "Book", holds: 2}, {format: "Book", holds: null}])[0].holds'), null);
+});
+
+test("Polaris falls back to an ISBN while keeping the title search link", async () => {
+  const requests = [];
+  const {run} = loadBackground({
+    book,
+    mockGet: async url => {
+      const request = new URL(url);
+      requests.push(request.searchParams.get("by") || "fragment");
+      if (request.searchParams.get("by") === "ISBN") {
+        return `<div class="brief-result">A different display title
+          <span>ISBN 9780307740915</span><span>Available (0 of 4)</span>
+          <span>Owner holds: 0</span></div>`;
+      }
+      return "<main>No titles found</main>";
+    }
+  });
+  run("get = mockGet");
+  const result = await run("searchPolaris(book)");
+  assert.deepEqual(requests, ["TI", "fragment", "ISBN"]);
+  assert.equal(new URL(result.catalogUrl).searchParams.get("term"), book.title);
+  assert.equal(result.formats.length, 1);
+  assert.equal(result.formats[0].total, 4);
+  assert.equal(result.formats[0].available, 0);
+  assert.equal(result.formats[0].holds, 0);
 });
 
 test("Libby retries the title when the first query gets a different author", async () => {

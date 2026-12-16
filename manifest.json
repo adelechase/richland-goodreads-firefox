@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Richland Library on Goodreads",
-  "version": "2.5.2",
+  "version": "2.5.3",
   "description": "Shows Richland Library physical holdings, live Libby availability, and independently searched Hoopla eBook/eAudiobook results on Goodreads.",
   "permissions": [
     "https://catalog.richlandlibrary.com/*",
