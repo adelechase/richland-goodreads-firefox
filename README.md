@@ -1,4 +1,4 @@
-# Richland Library on Goodreads — v2.5.1
+# Richland Library on Goodreads
 
 Firefox extension that shows Richland Library physical holdings, live Libby availability, and Hoopla eBook/eAudiobook availability on Goodreads.
 
@@ -14,7 +14,11 @@ The page currently links to the signed v2.5.1 XPI. The Firefox update feed remai
 
 ## Baseline and v2.5 behavior
 
-**v2.3 remains the known-good rollback baseline.** v2.5 was rebuilt directly from v2.3 with one functional change: Hoopla eBook and eAudiobook lookups are fully independent jobs. Each format gets its own hidden Firefox tab, polling loop, retry state, timeout, and queue, and one format cannot stop or shorten the other format's search.
+**v2.3 remains the known-good rollback baseline.** v2.5 was rebuilt directly from v2.3 with one functional change: Hoopla eBook and eAudiobook lookups are fully independent jobs. Each format gets its own background tab, polling loop, retry state, timeout, and queue.
+
+## v2.5.2 availability checks
+
+The extension checks book titles and author metadata before displaying matches, follows Hoopla title links to verify missing metadata, and reports lookup failures by service. Goodreads rows with delayed title data are checked when that data becomes available. Run the lookup regression tests with `node --test tests/test_lookup.cjs`.
 
 ## v2.5.1 release-preparation changes
 
@@ -57,7 +61,7 @@ Keep older update entries if you want Firefox to choose among versions based on 
 ## Mozilla self-distribution workflow
 
 1. Package the extension with `manifest.json` at the root of the ZIP.
-2. Submit the ZIP to addons.mozilla.org using the self-distribution/unlisted workflow.
+2. Open the existing add-on in Mozilla's Developer Hub and upload the ZIP as a new self-distributed version.
 3. Download the Mozilla-signed XPI.
 4. Create a GitHub Release for the same version and upload the signed XPI with the filename used by `updates.json`.
 5. Add that version and its GitHub Release URL to `updates.json` and commit the change. The website workflow automatically rebuilds the download page and preserves its instructions and styling.

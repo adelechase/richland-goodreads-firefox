@@ -24,15 +24,17 @@ function formatLine(f){
     return bits.join(" · ") || "Found in collection";
   }
   const availability = f.available == null || f.total == null ? "availability not shown" : `${f.available} of ${f.total} available`;
-  return `${availability} · ${plural(f.holds || 0, "hold")}`;
+  const holds = Number.isFinite(f.holds) ? plural(f.holds, "hold") : "";
+  return [availability, holds].filter(Boolean).join(" · ");
 }
 function resultText(r){
-  if (r.status === "error") return ["Catalog unavailable", r.error ? `Could not check catalog: ${r.error}` : "Could not check Richland Library right now.", "error"];
+  if (r.status === "error") return ["Check incomplete", "Could not verify availability.", "error"];
   if (r.status === "not_owned") return ["Not in collection", "No matching Richland Library title found.", "none"];
   if (Array.isArray(r.formats) && r.formats.length) {
     // The per-format rows already contain the useful copy counts. Do not repeat
     // a combined physical-copy total as a large headline above them.
-    return ["", "Availability by format and service", (r.available || 0) > 0 || r.formats.some(f=>f.digital && (f.always || (Number.isFinite(f.available)&&f.available>0) || /available now/i.test(f.statusText||""))) ? "yes" : "owned"];
+    const available = r.formats.some(f => f.available > 0 || f.always || /^available now$/i.test(f.statusText || ""));
+    return ["", "Availability by format and service", available ? "yes" : "owned"];
   }
   if (r.available == null) return ["In collection", "Richland Library owns this title; live copy count was not shown by the catalog.", "owned"];
   const copies = r.total == null ? `${r.available} available` : `${r.available} of ${r.total} available`;
@@ -58,11 +60,25 @@ function makeCard(r, compact=false){
   } else {
     formats.remove();
   }
-  el.querySelector('.rl-link').href=r.catalogUrl || 'https://catalog.richlandlibrary.com/polaris/';
+  const link = el.querySelector('.rl-link');
+  link.href = r.catalogUrl || 'https://catalog.richlandlibrary.com/polaris/';
+  const failed = (r.providers || []).filter(provider => provider.status === "error").map(provider => provider.name);
+  if (failed.length) {
+    const notice = document.createElement("div");
+    notice.className = "rl-sub";
+    notice.textContent = "Couldn't fully check " + failed.join(", ") + ".";
+    link.before(notice);
+  }
   return el;
 }
 function loading(compact=false){ const e=document.createElement('div'); e.className=`rl-card rl-loading${compact?' rl-compact':''}`; e.innerHTML='<div class="rl-brand">RICHLAND LIBRARY</div><div class="rl-headline">Checking catalog…</div>'; return e; }
-async function lookup(q){ try { return await API.runtime.sendMessage({type:'RL_LOOKUP',...q}); } catch(e){ return {status:'error',error:String(e)}; } }
+async function lookup(q) {
+  try {
+    return await API.runtime.sendMessage({type: "RL_LOOKUP", ...q}) || {status: "error"};
+  } catch (_) {
+    return {status: "error"};
+  }
+}
 
 async function bookPage(){
   if (!/\/book\/show\//.test(location.pathname) || document.querySelector('#rl-goodreads-book')) return;
@@ -84,7 +100,10 @@ function rowInfo(row){
   return {title,author:clean(auth?.textContent)};
 }
 async function enhanceRow(row){
-  if(seen.has(row)) return; seen.add(row); const q=rowInfo(row); if(!q.title) return;
+  if (seen.has(row)) return;
+  const q = rowInfo(row);
+  if (!q.title) return;
+  seen.add(row);
   if(row.tagName==='TR'){
     const td=document.createElement('td'); td.className='rl-list-cell'; td.append(loading(true)); row.append(td);
     const r=await lookup(q); td.replaceChildren(makeCard(r,true));

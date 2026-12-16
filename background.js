@@ -1,5 +1,4 @@
-/* Richland Library on Goodreads — background catalog client (v2.3).
-   Polaris search state is session-based, so requests are deliberately serialized. */
+/* Catalog, Libby, and Hoopla lookups for the Goodreads availability cards. */
 const API = typeof browser !== "undefined" ? browser : chrome;
 const BASES = [
   "https://rlcpac/polaris",
@@ -7,21 +6,39 @@ const BASES = [
   "https://catalog.richlandlibrary.com/polaris",
   "http://catalog.richlandlibrary.com/polaris"
 ];
-let activeBase = BASES[0];
+const POLARIS_ORIGINS = new Set(BASES.map(base => new URL(base).origin));
 const CTX = "1.1033.0.0.1";
 const cache = new Map();
-let queue = Promise.resolve();
+const inFlight = new Map();
+let polarisQueue = Promise.resolve();
 
 API.runtime.onMessage.addListener((msg) => {
   if (msg?.type !== "RL_LOOKUP") return;
-  const key = `${msg.isbn || ""}|${msg.title || ""}|${msg.author || ""}`.toLowerCase();
+  const q = {
+    title: typeof msg.title === "string" ? msg.title.trim() : "",
+    author: typeof msg.author === "string" ? msg.author.trim() : "",
+    isbn: typeof msg.isbn === "string" ? msg.isbn.trim() : ""
+  };
+  const key = JSON.stringify([q.isbn, q.title, q.author].map(value => value.toLowerCase()));
   if (cache.has(key)) return Promise.resolve(cache.get(key));
-  const job = queue.then(() => lookup(msg)).catch(err => ({status:"error", error:String(err.message || err), catalogUrl: makeSearchUrl(msg)}));
-  queue = job.then(() => undefined, () => undefined);
-  return job.then(result => { cache.set(key, result); setTimeout(() => cache.delete(key), 10 * 60 * 1000); return result; });
+  if (inFlight.has(key)) return inFlight.get(key);
+
+  const job = lookup(q).then(result => {
+    if (result.providers.every(provider => provider.status !== "error")) {
+      cache.set(key, result);
+      setTimeout(() => cache.delete(key), 10 * 60 * 1000);
+    }
+    return result;
+  }).catch(() => ({
+    status: "error",
+    formats: [],
+    catalogUrl: makeSearchUrl(q)
+  })).finally(() => inFlight.delete(key));
+  inFlight.set(key, job);
+  return job;
 });
 
-function makeSearchUrl({isbn, title}, base = activeBase, mode = "title") {
+function makeSearchUrl({isbn, title}, base = BASES[2], mode = "title") {
   // Polaris documents searchresults.aspx as a deep-link endpoint.  searchid is
   // session-specific, so hard-coding searchid=1 can resurrect the first search
   // performed in the session (the Lafayette bug).  Omit it entirely.
@@ -67,50 +84,38 @@ function getJson(url, options = {}) {
     };
     xhr.onerror = () => reject(new Error(`XHR network failure at ${xhr.responseURL || url}`));
     xhr.ontimeout = () => reject(new Error(`Timed out after ${Math.round((options.timeout || 20000)/1000)}s at ${url}`));
+    xhr.onabort = () => reject(new Error(`Request aborted at ${url}`));
     try { xhr.send(options.body == null ? null : JSON.stringify(options.body)); }
     catch (e) { reject(new Error(`XHR send failed: ${e.message || e}`)); }
   });
 }
 
-async function lookup(q) {
-  if (API.permissions && API.permissions.contains) {
-    const publicGranted = await API.permissions.contains({origins:["https://catalog.richlandlibrary.com/*"]});
-    const internalGranted = await API.permissions.contains({origins:["https://rlcpac/*"]});
-    if (!publicGranted || !internalGranted) {
-      throw new Error(`Firefox host permissions incomplete (catalog=${publicGranted}, rlcpac=${internalGranted})`);
-    }
-  }
-
-  const errors = [];
-  let physicalResult = null;
-  let finalCatalogUrl = makeSearchUrl(q);
-
+async function lookupPolaris(q) {
   // Search by TITLE first. Goodreads often exposes the ISBN of one specific
   // edition, while Richland may own a different edition. ISBN-first searching
   // made perfectly ordinary owned titles look absent.
+  let lastError;
   for (const base of BASES) {
     try {
-      activeBase = base;
+      if (API.permissions?.contains) {
+        const granted = await API.permissions.contains({origins: [new URL(base).origin + "/*"]});
+        if (!granted) continue;
+      }
       const catalogUrl = makeSearchUrl(q, base, "title");
-      finalCatalogUrl = catalogUrl;
-      const shell = await get(catalogUrl);
-      let html = shell;
+      let page = parsePolarisPage(await get(catalogUrl), q, base);
       try {
-        // If Polaris paints the result list through its AJAX fragment, this
-        // request runs after the title deep-link established the current search.
-        const ajax = await get(`${base}/search/components/ajaxResults.aspx?page=1&hpp=10&_=${Date.now()}`);
-        if (ajax && ajax.length > 100) html = ajax;
+        // The results fragment relies on the search established by the deep link.
+        const fragment = await get(`${base}/search/components/ajaxResults.aspx?page=1&hpp=10&_=${Date.now()}`);
+        const parsed = parsePolarisPage(fragment, q, base);
+        if (parsed.recognized && (!page.recognized || parsed.records.length > page.records.length)) page = parsed;
       } catch (_) {}
+      if (!page.recognized) throw new Error("Could not read the Polaris search results");
 
-      let records = parsePolarisRecords(html, q, base);
-
-      // Rare fallback: a title search can fail on punctuation/edition oddities.
-      // Only then try the Goodreads ISBN. This never replaces the title link.
+      let records = page.records;
       if (!records.length && q.isbn) {
         try {
           const isbnUrl = makeSearchUrl(q, base, "isbn");
-          const isbnHtml = await get(isbnUrl);
-          records = parsePolarisRecords(isbnHtml, q, base);
+          records = parsePolarisPage(await get(isbnUrl), q, base).records;
         } catch (_) {}
       }
 
@@ -119,46 +124,51 @@ async function lookup(q) {
           await enrichRecordAvailability(record, base);
         }
       }
-      physicalResult = finalizeRecords(records);
-      // A successful request is enough. Do not allow another base to resurrect
-      // an earlier session's search results.
-      break;
-    } catch (e) {
-      const label = base.includes("rlcpac") ? (base.startsWith("https:") ? "RLCPAC HTTPS" : "RLCPAC HTTP") : (base.startsWith("https:") ? "PUBLIC HTTPS" : "PUBLIC HTTP");
-      errors.push(`${label}: ${e.message || e}`);
+      const formats = aggregateFormats(records).filter(f => !/^e(?:Book|Audiobook)$/i.test(f.format));
+      return {formats, catalogUrl};
+    } catch (error) {
+      lastError = error;
     }
   }
+  throw lastError || new Error("Firefox catalog permission is unavailable");
+}
 
-  // Libby/hoopla are checked independently. A title can be digital-only even
-  // when Polaris has no matching physical record.
-  let digital = [];
-  try { digital = await lookupDigital(q); } catch (_) {}
+function searchPolaris(q) {
+  // Only Polaris's deep link, AJAX fragment, and record requests share search state.
+  const job = polarisQueue.then(() => lookupPolaris(q));
+  polarisQueue = job.catch(() => undefined);
+  return job;
+}
 
-  if (!physicalResult && !digital.length) {
-    if (errors.length) throw new Error(errors.join(" | "));
-    return {status:"not_owned", available:0, total:0, formats:[], catalogUrl:finalCatalogUrl};
-  }
-
-  const physicalFormats = (physicalResult?.formats || []).filter(f => !/^e(?:Book|Audiobook)$/i.test(f.format || ""));
-  const formats = [...physicalFormats, ...digital.map(digitalToFormatRow)];
-  if (!formats.length) return {status:"not_owned", available:0, total:0, formats:[], catalogUrl:finalCatalogUrl};
-
-  const known = formats.filter(f => !f.digital && f.available != null && f.total != null);
-  const available = known.length ? known.reduce((n,f)=>n+f.available,0) : null;
-  const total = known.length ? known.reduce((n,f)=>n+f.total,0) : null;
-  const holds = formats.reduce((n,f)=>n+(Number.isFinite(f.holds)?f.holds:0),0);
+async function lookup(q) {
+  const names = ["Richland Library catalog", "Libby", "Hoopla eBook", "Hoopla eAudiobook"];
+  const [physical, ...digital] = await Promise.allSettled([
+    searchPolaris(q),
+    searchLibby(q),
+    searchHooplaFormat(q, "eBook"),
+    searchHooplaFormat(q, "eAudiobook")
+  ]);
+  const physicalFormats = physical.status === "fulfilled" ? physical.value.formats : [];
+  const knownPhysical = physicalFormats.filter(format => format.available != null && format.total != null);
+  const formats = [
+    ...physicalFormats,
+    ...digital.flatMap(result => result.status === "fulfilled" ? result.value.formats.map(digitalToFormatRow) : [])
+  ];
+  const providers = [physical, ...digital].map((result, index) => {
+    if (result.status === "rejected" || result.value.complete === false) return {name: names[index], status: "error"};
+    return {name: names[index], status: result.value.formats.length ? "found" : "no_match"};
+  });
+  let status = "not_owned";
+  if (formats.length) status = "owned";
+  else if (providers.some(provider => provider.status === "error")) status = "error";
   return {
-    status:"owned", available, total, holds, formats,
-    recordsParsed: physicalResult?.recordsParsed || 0,
-    digitalProvidersChecked:["Libby","hoopla"],
-    catalogUrl:finalCatalogUrl
+    status, formats, providers,
+    available: knownPhysical.length ? knownPhysical.reduce((sum, format) => sum + format.available, 0) : null,
+    total: knownPhysical.length ? knownPhysical.reduce((sum, format) => sum + format.total, 0) : null,
+    catalogUrl: physical.status === "fulfilled" ? physical.value.catalogUrl : makeSearchUrl(q)
   };
 }
 
-function norm(s) {
-  return (s || "").toLowerCase().normalize("NFKD").replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim();
-}
-function titleCore(s) { return norm(s).replace(/\b(a|an|the)\b/g, " ").replace(/\s+/g," ").trim(); }
 function decodeEntities(s) {
   return (s || "").replace(/&nbsp;/gi," ").replace(/&amp;/gi,"&").replace(/&#39;|&apos;/gi,"'")
     .replace(/&quot;/gi,'"').replace(/&lt;/gi,"<").replace(/&gt;/gi,">");
@@ -167,44 +177,6 @@ function stripTags(s) {
   return decodeEntities((s || "").replace(/<script[\s\S]*?<\/script>/gi," ").replace(/<style[\s\S]*?<\/style>/gi," ")
     .replace(/<[^>]+>/g," ")).replace(/\s+/g," ").trim();
 }
-function attributeText(s) {
-  const out = [];
-  const re = /\b(?:alt|title|src|class|aria-label)\s*=\s*["']([^"']+)["']/gi;
-  let m;
-  while ((m = re.exec(s || ""))) out.push(decodeEntities(m[1]));
-  return out.join(" ");
-}
-
-function authorLooksLikeTarget(text, authorName) {
-  const hay = norm(text);
-  const a = norm(authorName || "");
-  if (!a) return true;
-
-  // Goodreads normally supplies "Sarah Vowell", while Polaris commonly renders
-  // authority headings as "Vowell, Sarah, 1969-".  Requiring the literal full
-  // name therefore rejects perfectly good matches.  Accept either name order,
-  // and fall back to surname + first-name matching.
-  const parts = a.split(/\s+/).filter(Boolean);
-  if (!parts.length) return true;
-  if (hay.includes(a)) return true;
-
-  const first = parts[0];
-  const last = parts[parts.length - 1];
-  if (hay.includes(`${last} ${first}`)) return true;
-  if (hay.includes(last) && (parts.length === 1 || hay.includes(first))) return true;
-  return false;
-}
-
-function looksLikeTarget(text, q) {
-  const target = titleCore(q.title);
-  const nt = titleCore(text);
-  if (q.isbn && text.replace(/[^0-9Xx]/g,"").includes(q.isbn.replace(/[^0-9Xx]/g,""))) return true;
-  if (!target || !nt.includes(target)) return false;
-  // The result card itself can omit the author for some e-content records.
-  // Once the title matches, do not discard a valid format solely for that.
-  return true;
-}
-
 function elementMeta(el) {
   if (!el) return "";
   const bits = [el.textContent || "", el.id || "", el.className || ""];
@@ -219,78 +191,8 @@ function elementMeta(el) {
   return bits.join(" ");
 }
 
-function hasAvailabilityText(text) {
-  return /\bavailable(?:\s+copies?)?\b/i.test(text || "");
-}
-function hasNumericAvailability(text) {
-  // Richland's Polaris uses both "Available (0 of 3)" and
-  // "Available copies: 2 (of 5)". The latter has the opening parenthesis
-  // *between* the available count and "of", which older versions missed.
-  return /\bavailable(?:\s+copies?)?\s*[:\-]?\s*(?:\(\s*)?\d+\s*(?:\(\s*)?(?:\/|of)\s*\d+\s*\)?/i.test(cleanText(text || ""));
-}
-
-function titleAnchorMatches(anchorText, wantedTitle) {
-  const a = titleCore(anchorText);
-  const t = titleCore(wantedTitle);
-  if (!a || !t) return false;
-  return a === t || a.includes(t) || t.includes(a);
-}
-
-function extractResultElements(html, q) {
-  if (typeof DOMParser === "undefined") return [];
-  let doc;
-  try { doc = new DOMParser().parseFromString(html || "", "text/html"); }
-  catch (_) { return []; }
-
-  const candidates = [];
-  // Polaris 8 exposes one title group per result. Starting from that stable
-  // element is much safer than starting from every matching anchor.
-  const titleGroups = [...doc.querySelectorAll(".nsm-brief-primary-title-group")];
-  const seeds = titleGroups.length ? titleGroups : [...doc.querySelectorAll("a")];
-
-  for (const seed of seeds) {
-    const anchor = seed.matches && seed.matches("a") ? seed : seed.querySelector?.("a.nsm-brief-action-link, a");
-    const anchorText = cleanText(anchor?.textContent || seed.textContent || "");
-    if (!titleAnchorMatches(anchorText, q.title)) continue;
-
-    let el = seed;
-    let best = null;
-    let bestNumeric = null;
-    for (let depth = 0; el && depth < 14; depth++, el = el.parentElement) {
-      const text = cleanText(el.textContent || "");
-      let matchingTitles = 0;
-      try {
-        const groups = el.querySelectorAll(".nsm-brief-primary-title-group");
-        if (groups.length) matchingTitles = [...groups].filter(g => titleAnchorMatches(g.textContent || "", q.title)).length;
-        else matchingTitles = [...el.querySelectorAll("a")].filter(a => titleAnchorMatches(a.textContent || "", q.title)).length;
-      } catch (_) {}
-      if (matchingTitles > 1) break; // we have climbed into the multi-result container
-
-      const useful = /full\s+display|place\s+hold|publishing|published|owner\s+holds?|requests?|availability/i.test(text);
-      if (useful && text.length < 12000) best = el;
-      if (hasNumericAvailability(text) && text.length < 12000) { bestNumeric = el; break; }
-    }
-    const chosen = bestNumeric || best;
-    if (chosen && !candidates.includes(chosen)) candidates.push(chosen);
-  }
-
-  // Keep one container per result.
-  return candidates.filter(el => !candidates.some(other => other !== el && el.contains(other)));
-}
-
 function cleanText(s) {
   return decodeEntities(s || "").replace(/\s+/g, " ").trim();
-}
-
-function splitResultChunks(html) {
-  // Regex fallback for contexts where DOMParser is unavailable or Polaris changes markup.
-  let chunks = (html || "").split(/(?=<(?:div|li|tr)[^>]+(?:class|id)=["'][^"']*(?:nsm-brief-primary|nsm-brief|brief-primary|brief|searchresult|search-result|result-item|bib-result)[^"']*["'])/i);
-  chunks = chunks.filter(x => /available|requests|owner holds|full display|place hold/i.test(x));
-  if (chunks.length > 1) return chunks;
-
-  const marker = /(?=(?:^|>)[\s\r\n]*(?:<[^>]+>[\s\r\n]*)*\d+\.\s*(?:<[^>]+>[\s\r\n]*)*<a\b)/gi;
-  const flat = (html || "").split(marker).filter(x => /available|requests|owner holds|full display|place hold/i.test(x));
-  return flat.length ? flat : [html];
 }
 
 function parseAvailability(text) {
@@ -310,7 +212,7 @@ function parseAvailability(text) {
   return {available:null, total:null};
 }
 
-function parseHoldsMaybe(text) {
+function parseHolds(text) {
   // Polaris uses several labels for the same title-level demand count.
   // Return null when the page does not expose a count so we do not turn
   // "unknown" into a misleading zero.
@@ -328,17 +230,9 @@ function parseHoldsMaybe(text) {
   }
   return null;
 }
-function parseHolds(text) {
-  const n = parseHoldsMaybe(text);
-  return n == null ? 0 : n;
-}
 
-function detectFormat(source, text) {
-  // source may be an Element (preferred) or an HTML string (fallback).
-  let meta = text || "";
-  if (source && typeof source === "object" && source.nodeType === 1) meta += " " + elementMeta(source);
-  else meta += " " + attributeText(source || "");
-  meta = cleanText(meta).toLowerCase();
+function detectFormat(card, text) {
+  const meta = cleanText(text + " " + elementMeta(card)).toLowerCase();
 
   if (/\blarge\s*print\b|thorndike\s+press/.test(meta)) return "Large Print";
   if (/\beaudiobook\b|e-audiobook|electronic audiobook|downloadable audiobook|digital audiobook/.test(meta)) return "eAudiobook";
@@ -354,7 +248,7 @@ function aggregateFormats(entries) {
     if (!groups.has(key)) groups.set(key, {format:key, available:0, total:0, holds:0, availabilityKnown:true, records:0});
     const g = groups.get(key);
     g.records++;
-    g.holds += Number.isFinite(e.holds) ? e.holds : 0;
+    g.holds = g.holds == null || e.holds == null ? null : g.holds + e.holds;
     if (e.available == null || e.total == null) {
       g.availabilityKnown = false;
     } else {
@@ -379,8 +273,13 @@ function absolutePolarisUrl(value, base) {
   const quoted = v.match(/["']([^"']*(?:title|availability|holdings|item|display|bib)[^"']*)["']/i);
   if (!/^https?:/i.test(v) && quoted) v = quoted[1];
   if (/^javascript:/i.test(v)) return null;
-  try { return new URL(v, base.endsWith('/') ? base : base + '/').href; }
-  catch (_) { return null; }
+  try {
+    const url = new URL(v, base.endsWith("/") ? base : base + "/");
+    if (!POLARIS_ORIGINS.has(url.origin)) return null;
+    return url.pathname.toLowerCase().startsWith("/polaris/") ? url.href : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function actionUrlsFromElement(el, base) {
@@ -409,41 +308,57 @@ function actionUrlsFromElement(el, base) {
   return urls.filter(x => !seen.has(x.url) && seen.add(x.url));
 }
 
-function parsePolarisRecords(html, q, base) {
-  const wholeText = stripTags(html);
-  if (/no (titles|results|matches) (were )?found|0 results|your search.*no results/i.test(wholeText)) return [];
+function polarisResultCard(seed, seeds, body) {
+  let card = seed;
+  for (let parent = seed.parentElement; parent && parent !== body; parent = parent.parentElement) {
+    if (parent.textContent.length > 12000 || seeds.some(other => other !== seed && parent.contains(other))) break;
+    card = parent;
+    if (card.matches("article, li, tr, [role='listitem'], .nsm-brief") &&
+        /\b(?:availab\w+|author|hold|display)\b/i.test(card.textContent)) break;
+  }
+  return card;
+}
+
+function parsePolarisPage(html, q, base) {
+  const doc = new DOMParser().parseFromString(html || "", "text/html");
+  const groups = [...doc.querySelectorAll(".nsm-brief-primary-title-group")];
+  const seeds = groups.length ? groups : [...doc.querySelectorAll('a[href*="title.aspx" i], a[itemprop="name"]')]
+    .filter(anchor => {
+      const title = cleanText(anchor.textContent);
+      return title && !/^(?:full display|view (?:title|details)|more information)$/i.test(title);
+    });
   const records = [];
-  const elements = extractResultElements(html, q);
-  for (const el of elements) {
-    const text = cleanText(el.textContent || '');
-    if (!looksLikeTarget(text, q)) continue;
+  const seen = new Set();
+  for (const seed of seeds) {
+    const anchor = seed.matches("a") ? seed : seed.querySelector("a.nsm-brief-action-link") || seed.querySelector("a");
+    const [title, responsibility] = cleanText(anchor?.textContent || seed.textContent).split(/\s+\/\s+/, 2);
+    if (!titleMatches(title, q.title) && !q.isbn) continue;
+    const card = polarisResultCard(seed, seeds, doc.body);
+    if (seen.has(card)) continue;
+    const text = cleanText(card.textContent);
+    const authors = [
+      ...card.querySelectorAll('[class*="primary-author" i], [itemprop="author"], a[href*="by=AU" i]')
+    ].map(el => cleanText(el.textContent).replace(/^author\s*:\s*/i, ""));
+    if (responsibility) authors.push(...responsibility.split(/\s*;\s*|\s+and\s+/i).map(name => name.replace(/^(?:written )?by\s+/i, "")));
+    const isbnFields = [...card.querySelectorAll('[itemprop="isbn"]')].map(el => el.getAttribute("content") || el.textContent);
+    for (const match of text.matchAll(/\bISBN(?:-?1[03])?\s*:?\s*((?:97[89](?:[ -]?\d){10}|\d(?:[ -]?\d){8}[ -]?[\dX]))\b/gi)) {
+      isbnFields.push(match[1]);
+    }
+    const sameEdition = isbnFields.some(isbn => isbnMatches(isbn, q.isbn));
+    const statedAuthors = authors.filter(Boolean);
+    if (!sameEdition && (!titleMatches(title, q.title) ||
+        (q.author && statedAuthors.length && !statedAuthors.some(author => authorMatches(author, q.author))))) continue;
+    seen.add(card);
     const {available, total} = parseAvailability(text);
     records.push({
-      format: detectFormat(el, text),
+      format: detectFormat(card, text),
       available, total,
       holds: parseHolds(text),
-      raw: text.slice(0,1200),
-      urls: actionUrlsFromElement(el, base)
+      urls: actionUrlsFromElement(card, base)
     });
   }
-  if (!records.length) {
-    const chunks = splitResultChunks(html);
-    for (const chunk of chunks) {
-      const text = stripTags(chunk);
-      if (!looksLikeTarget(text, q)) continue;
-      const {available, total} = parseAvailability(text);
-      // Regex fallback can still discover ordinary hrefs.
-      const urls = [];
-      const hrefRe = /(?:href|data-href|data-url)\s*=\s*["']([^"']+)["']/gi;
-      let m;
-      while ((m = hrefRe.exec(chunk))) {
-        const u = absolutePolarisUrl(m[1], base);
-        if (u) urls.push({url:u, kind:/avail|holding|item/i.test(m[1])?'availability':/title|display|bib/i.test(m[1])?'detail':'other'});
-      }
-      records.push({format:detectFormat(chunk,text), available,total, holds:parseHolds(text), raw:text.slice(0,1200), urls});
-    }
-  }
-  return records;
+  const empty = /\bno (?:titles|results|matches|records) (?:were )?found\b|\b0 (?:results|matches)\b|\byour search returned no results\b/i.test(stripTags(html));
+  return {recognized: seeds.length > 0 || empty, records};
 }
 
 function availabilityFromAnyHtml(html) {
@@ -479,7 +394,7 @@ async function enrichRecordAvailability(record, base) {
     if (action?.kind === "availability") return 2;
     return 3;
   };
-  const ordered = [...(record.urls || [])].sort((a,b) => rank(a) - rank(b));
+  const ordered = record.urls.filter(action => rank(action) < 3).sort((a,b) => rank(a) - rank(b));
   const tried = new Set();
 
   for (const action of ordered) {
@@ -488,7 +403,7 @@ async function enrichRecordAvailability(record, base) {
     try {
       const html = await get(action.url);
       const found = availabilityFromAnyHtml(html);
-      const pageHolds = parseHoldsMaybe(stripTags(html));
+      const pageHolds = parseHolds(stripTags(html));
       if (pageHolds != null) record.holds = pageHolds;
       if (found.available != null && found.total != null) {
         record.available = found.available;
@@ -510,7 +425,7 @@ async function enrichRecordAvailability(record, base) {
             try {
               const h2 = await get(x.url);
               const f2 = availabilityFromAnyHtml(h2);
-              const h2Holds = parseHoldsMaybe(stripTags(h2));
+              const h2Holds = parseHolds(stripTags(h2));
               if (h2Holds != null) record.holds = h2Holds;
               if (f2.available != null && f2.total != null) {
                 record.available = f2.available;
@@ -525,50 +440,34 @@ async function enrichRecordAvailability(record, base) {
   }
 }
 
-function finalizeRecords(matches) {
-  if (!matches.length) return {status:'not_owned', available:0, total:0, formats:[]};
-  const formats = aggregateFormats(matches);
-  const known = formats.filter(f => f.available != null && f.total != null);
-  const available = known.length === formats.length ? known.reduce((n,f)=>n+f.available,0) : null;
-  const total = known.length === formats.length ? known.reduce((n,f)=>n+f.total,0) : null;
-  const holds = formats.reduce((n,f)=>n+(f.holds || 0),0);
-  return {
-    status:'owned', available, total, holds, formats,
-    recordsParsed:matches.length,
-    raw:matches.map(m=>m.raw).join(' || ').slice(0,3200)
-  };
-}
-
 // ---------- Digital providers: Libby / OverDrive and hoopla ----------
 const LIBBY_BASE = "https://myrl.overdrive.com";
 const THUNDER_BASE = "https://thunder.api.overdrive.com/v2";
 const HOOPLA_BASE = "https://www.hoopladigital.com";
+const HOOPLA_FORMAT_FILTERS = {eBook: "5", eAudiobook: "8"};
 let libbyLibraryIdPromise = null;
+const libbyQueues = Array.from({length: 4}, () => Promise.resolve());
+let nextLibbyQueue = 0;
 let hooplaEbookTabQueue = Promise.resolve();
 let hooplaAudiobookTabQueue = Promise.resolve();
 
-function titleMatchText(a, b) {
-  const x = titleCore(a), y = titleCore(b);
-  return !!x && !!y && (x === y || x.includes(y) || y.includes(x));
-}
-function authorLastName(author) {
-  const parts = norm(author || "").split(/\s+/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : "";
-}
 function libbyMediaList(payload) {
   if (Array.isArray(payload)) return payload;
   for (const key of ["items","media","results","titles","data"]) {
     if (Array.isArray(payload?.[key])) return payload[key];
   }
-  return [];
+  throw new Error("Could not read the Libby search results");
 }
-function libbyAuthorText(item) {
-  const bits = [item?.firstCreatorName, item?.primaryCreator?.name];
-  for (const c of (item?.creators || [])) bits.push(c?.name, c?.creatorName);
-  return bits.filter(Boolean).join(" ");
+function libbyAuthors(item) {
+  const creators = Array.isArray(item?.creators) ? item.creators : [];
+  const authors = creators.filter(creator => /author|writer/i.test(creator?.role?.name || creator?.role || ""))
+    .map(creator => creator?.name || creator?.creatorName).filter(Boolean);
+  if (authors.length) return authors;
+  return [item?.firstCreatorName, item?.primaryCreator?.name].filter(Boolean);
 }
 function libbyFormat(item) {
-  const t = `${item?.type?.id || ""} ${item?.type?.name || ""} ${(item?.formats || []).map(f=>`${f?.id||""} ${f?.name||""}`).join(" ")}`.toLowerCase();
+  const formats = Array.isArray(item?.formats) ? item.formats : [];
+  const t = `${item?.type?.id || ""} ${item?.type?.name || ""} ${formats.map(f => `${f?.id || ""} ${f?.name || ""}`).join(" ")}`.toLowerCase();
   if (/audio/.test(t)) return "eAudiobook";
   if (/ebook|kindle|epub|overdrive read/.test(t)) return "eBook";
   return null;
@@ -580,10 +479,13 @@ function libbyMediaUrl(item) {
 }
 function libbyStatus(item) {
   const always = String(item?.availabilityType || "").toLowerCase() === "always";
-  const available = Number.isFinite(item?.availableCopies) ? item.availableCopies : (item?.isAvailable ? 1 : 0);
+  const available = Number.isFinite(item?.availableCopies) ? item.availableCopies : null;
   const total = Number.isFinite(item?.ownedCopies) ? item.ownedCopies : null;
-  const holds = Number.isFinite(item?.holdsCount) ? item.holdsCount : 0;
-  let statusText = always ? "Always available" : (item?.isAvailable || available > 0) ? "Available now" : "Wait list";
+  const holds = Number.isFinite(item?.holdsCount) ? item.holdsCount : null;
+  let statusText = "Found in collection";
+  if (always) statusText = "Always available";
+  else if (item?.isAvailable === true || available > 0) statusText = "Available now";
+  else if (item?.isAvailable === false || available === 0) statusText = "Wait list";
   return {statusText, available: always ? null : available, total: always ? null : total, holds, always};
 }
 
@@ -600,61 +502,80 @@ async function resolveLibbyLibraryId() {
       try {
         const data = await getJson(`${THUNDER_BASE}/libraries?page=${page}&perPage=100`);
         const list = Array.isArray(data) ? data : (data?.items || data?.libraries || data?.results || []);
-        const match = list.find(x => norm(x?.name) === "richland library" || (norm(x?.name).includes("richland library") && /south carolina|\bsc\b/.test(norm(`${x?.name||""} ${x?.city||""} ${x?.state||""}`))));
+        const match = list.find(x => normalizeBookText(x?.name) === "richland library" ||
+          (normalizeBookText(x?.name).includes("richland library") &&
+           /south carolina|\bsc\b/.test(normalizeBookText(`${x?.name || ""} ${x?.city || ""} ${x?.state || ""}`))));
         if (match?.id) return match.id;
       } catch (_) {}
     }
     // Keep the likely slug as a last attempt. The media request will fail cleanly
     // if OverDrive changes it.
-    return "myrl";
-  })();
+    return null;
+  })().then(id => {
+    // Retry discovery on a later lookup if we could only guess the library ID.
+    if (!id) libbyLibraryIdPromise = null;
+    return id || "myrl";
+  });
   return libbyLibraryIdPromise;
 }
 
-async function searchLibby(q) {
+function searchLibby(q) {
+  // Limit the requests started when a long Goodreads list opens at once.
+  const index = nextLibbyQueue;
+  nextLibbyQueue = (nextLibbyQueue + 1) % libbyQueues.length;
+  const job = libbyQueues[index].then(() => lookupLibby(q));
+  libbyQueues[index] = job.catch(() => undefined);
+  return job;
+}
+
+async function lookupLibby(q) {
   const libraryId = await resolveLibbyLibraryId();
-  const last = authorLastName(q.author);
+  const last = normalizeBookText(q.author).split(" ").pop();
   const terms = [];
   if (q.title && last) terms.push(`${q.title} ${last}`);
   if (q.title) terms.push(q.title);
-  const seenTerm = new Set();
-  let candidates = [];
+  const matches = new Map();
+  const unverified = new Set();
+  let completed = false;
   for (const term of terms) {
-    if (!term || seenTerm.has(norm(term))) continue;
-    seenTerm.add(norm(term));
+    let candidates;
     try {
       const data = await getJson(`${THUNDER_BASE}/libraries/${encodeURIComponent(libraryId)}/media?query=${encodeURIComponent(term)}&perPage=25`);
       candidates = libbyMediaList(data);
-      if (candidates.length) break;
-    } catch (_) {}
+    } catch (_) {
+      continue;
+    }
+    for (const item of candidates) {
+      if (!titleMatches(item?.title || item?.sortTitle, q.title)) continue;
+      const format = libbyFormat(item);
+      if (!format || matches.has(format)) continue;
+      const authors = libbyAuthors(item);
+      if (q.author && !isbnMatches(item?.isbn, q.isbn)) {
+        if (!authors.length) unverified.add(format);
+        if (!authors.some(author => authorMatches(author, q.author))) continue;
+      }
+      matches.set(format, {provider: "Libby", format, url: libbyMediaUrl(item), ...libbyStatus(item)});
+      unverified.delete(format);
+    }
+    if (term === q.title || matches.size === 2) {
+      completed = true;
+      break;
+    }
   }
-  const out = [];
-  const seen = new Set();
-  for (const item of candidates) {
-    if (!titleMatchText(item?.title || item?.sortTitle || "", q.title)) continue;
-    const author = libbyAuthorText(item);
-    if (q.author && author && !authorLooksLikeTarget(author, q.author)) continue;
-    const fmt = libbyFormat(item);
-    if (!fmt) continue;
-    const key = `${fmt}|${item?.id || item?.reserveId || item?.title}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const st = libbyStatus(item);
-    out.push({provider:"Libby",format:fmt,url:libbyMediaUrl(item),...st});
-  }
-  return out;
+  return {formats: [...matches.values()], complete: completed && unverified.size === 0};
 }
 
-function hooplaSearchUrl(q) {
-  // Match Hoopla's current direct-search URL. Keeping scope/type explicit avoids
-  // landing on a generic discovery state that may not render title cards.
+function hooplaSearchUrl(q, format) {
+  // Use the same format filters as Hoopla's search page.
   const u = new URL(`${HOOPLA_BASE}/search`);
-  u.search = new URLSearchParams({q:(q.title || "").trim(), scope:"everything", type:"direct"});
+  u.search = new URLSearchParams({
+    q: q.title.trim(), scope: "everything", type: "direct", kindId: HOOPLA_FORMAT_FILTERS[format]
+  });
   return u.href;
 }
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 function waitForTabComplete(tabId, timeout=18000) {
-  return new Promise(async (resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let done = false;
     const finish = (err) => {
       if (done) return; done = true;
@@ -663,107 +584,74 @@ function waitForTabComplete(tabId, timeout=18000) {
       err ? reject(err) : resolve();
     };
     const listener = (id, info) => { if (id === tabId && info.status === "complete") finish(); };
-    API.tabs.onUpdated.addListener(listener);
     const timer = setTimeout(() => finish(new Error("hoopla tab load timeout")), timeout);
-    try {
-      const t = await API.tabs.get(tabId);
+    API.tabs.onUpdated.addListener(listener);
+    API.tabs.get(tabId).then(t => {
       if (t?.status === "complete") finish();
-    } catch (e) { finish(e); }
+    }, finish);
   });
 }
-function hooplaScanCode(q, targetFormat) {
-  const data = JSON.stringify({title:q.title || "",author:q.author || "",searchUrl:hooplaSearchUrl(q),targetFormat});
-  return `(() => {\n`+
-`const q=${data};\n`+
-`const norm=s=>(s||'').toLowerCase().normalize('NFKD').replace(/[’']/g,'').replace(/[^a-z0-9]+/g,' ').trim();\n`+
-`const core=s=>norm(s).replace(/\\b(a|an|the)\\b/g,' ').replace(/\\s+/g,' ').trim();\n`+
-`const tm=(a,b)=>{const x=core(a),y=core(b);return !!x&&!!y&&(x===y||x.includes(y)||y.includes(x));};\n`+
-`const last=norm(q.author).split(/\\s+/).filter(Boolean).pop()||'';\n`+
-`const targetFmt=q.targetFormat==='eAudiobook'?'eAudiobook':'eBook';\n`+
-`const out=[],seen=new Set();\n`+
-`const textOf=el=>(el?.innerText||el?.textContent||'').replace(/\\s+/g,' ').trim();\n`+
-`const hrefKind=href=>/\\/audiobook\\//i.test(href)?'eAudiobook':/\\/ebook\\//i.test(href)?'eBook':null;\n`+
-`const textKind=text=>/\\baudiobooks?\\b/i.test(text)?'eAudiobook':/\\be[ -]?books?\\b/i.test(text)?'eBook':null;\n`+
-`const cardFor=el=>{let x=el,best=el; for(let i=0;i<9&&x;i++,x=x.parentElement){const t=textOf(x); if(t.length>=10&&t.length<2200) best=x; if(t.length>=2200) break; if(x.matches?.('article,li,[role="listitem"],[data-testid*="card" i],[data-testid*="title" i]')) {best=x; break;}} return best;};\n`+
-`const add=(el,hrefHint)=>{const card=cardFor(el); const text=textOf(card); const own=textOf(el); const imgAlt=el?.querySelector?.('img')?.alt||el?.closest?.('a')?.querySelector?.('img')?.alt||''; const aria=el?.getAttribute?.('aria-label')||''; const titleish=[own,imgAlt,aria,text].filter(Boolean).join(' '); if(!tm(titleish,q.title)) return; if(last&&!norm(text).includes(last)){const exact=[own,imgAlt,aria].some(v=>core(v)===core(q.title)); if(!exact) return;} let link=hrefHint||''; if(!link){const links=[...card.querySelectorAll?.('a[href]')||[]]; const wanted=targetFmt==='eAudiobook'?/\\/audiobook\\//i:/\\/ebook\\//i; const found=links.find(a=>wanted.test(a.href||''))||links.find(a=>/\\/title\\//i.test(a.href||'')); link=found?.href||'';} let fmt=hrefKind(link)||textKind(text); if(!fmt&&/\\/title\\//i.test(link)){fmt=textKind(text);} if(!fmt||fmt!==targetFmt) return; const key=fmt+'|'+(link||q.searchUrl); if(seen.has(key)) return; seen.add(key); out.push({provider:'hoopla',format:fmt,statusText:'Available now',holds:null,available:null,total:null,url:link||q.searchUrl});};\n`+
-`for(const a of document.querySelectorAll('main a[href], a[href]')){const href=a.href||''; if(!/\\/(?:audiobook|ebook|title)\\//i.test(href)) continue; add(a,href);}\n`+
-`if(!out.length){for(const el of document.querySelectorAll('main h1,main h2,main h3,main h4,main [aria-label],main img[alt],main p,main span,main div')){const own=[textOf(el),el.getAttribute?.('aria-label')||'',el.getAttribute?.('alt')||''].join(' '); if(!tm(own,q.title)) continue; add(el,'');}}\n`+
-`return {rows:out,ready:document.readyState,bodyHasTitle:core(document.body?.innerText||'').includes(core(q.title)),url:location.href};})()`;
-}
-function hooplaSubmitSearchCode(q) {
-  const title = JSON.stringify(q.title || "");
-  return `(() => { const title=${title}; const input=[...document.querySelectorAll('input')].find(i=>/search/i.test([i.type,i.placeholder,i.getAttribute('aria-label')].join(' '))); if(!input) return false; input.focus(); const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set; if(set) set.call(input,title); else input.value=title; input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); const form=input.closest('form'); if(form){ if(form.requestSubmit) form.requestSubmit(); else form.submit(); return true; } input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true})); input.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true})); return true; })()`;
+function scanHoopla(tabId, book, format, detailUrl) {
+  return API.tabs.sendMessage(tabId, {type: "RL_HOOPLA_SCAN", book, format, detailUrl}, {frameId: 0}).catch(() => null);
 }
 
-async function searchHooplaFormatInHiddenTab(q, targetFormat) {
-  // v2.5 starts one independent hidden-tab search for each Hoopla format.
-  // Each search owns its own tab, polling loop, retry state, and timeout. A
-  // result or timeout in one format cannot end the other format's search.
-  // Matching otherwise remains the v2.3 matching logic.
-  if (!API.tabs?.create || !q.title) return [];
-  let tab = null;
+async function searchHooplaFormatInTab(q, format) {
+  const tab = await API.tabs.create({url: hooplaSearchUrl(q, format), active: false});
   try {
-    tab = await API.tabs.create({url:hooplaSearchUrl(q), active:false});
     await waitForTabComplete(tab.id);
-
+    const found = url => ({formats: [{provider: "Hoopla", format, statusText: "Found on Hoopla", url}]});
+    const candidates = new Set();
+    const started = Date.now();
+    const deadline = started + 12000;
+    let ready = false;
     let submitted = false;
-    const deadline = Date.now() + 12000;
     while (Date.now() < deadline) {
-      try {
-        const res = await API.tabs.executeScript(tab.id,{code:hooplaScanCode(q, targetFormat)});
-        const payload = Array.isArray(res) ? res[0] : null;
-        const rows = Array.isArray(payload?.rows) ? payload.rows.filter(r => r?.format === targetFormat) : [];
-        if (rows.length) return rows.slice(0, 1);
-
-        // If this format's Hoopla tab redirected to a generic page or did not
-        // hydrate the query, submit the visible search box once for this tab.
-        if (!submitted && payload && payload.bodyHasTitle === false && Date.now() + 5000 < deadline) {
-          submitted = true;
-          try { await API.tabs.executeScript(tab.id,{code:hooplaSubmitSearchCode(q)}); } catch (_) {}
-        }
-      } catch (_) {}
+      const page = await scanHoopla(tab.id, q, format);
+      if (page?.match) return found(page.match);
+      for (const url of page?.candidates || []) candidates.add(url);
+      if (page?.ready) ready = true;
+      if (page?.empty && !candidates.size && Date.now() - started > 1500) return {formats: []};
+      if (!submitted && page && !ready && Date.now() - started > 1500) {
+        submitted = true;
+        await API.tabs.sendMessage(tab.id, {type: "RL_HOOPLA_SUBMIT", title: q.title}, {frameId: 0}).catch(() => {});
+      }
       await delay(900);
     }
-    return [];
+
+    const maxDetails = 4;
+    let complete = ready && candidates.size <= maxDetails;
+    for (const url of [...candidates].slice(0, maxDetails)) {
+      try {
+        await API.tabs.update(tab.id, {url});
+        await waitForTabComplete(tab.id, 4500);
+        let checked = false;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const page = await scanHoopla(tab.id, q, format, url);
+          if (page?.match) return found(page.match);
+          if (page?.ready) checked = true;
+          await delay(400);
+        }
+        if (!checked) complete = false;
+      } catch (_) {
+        complete = false;
+      }
+    }
+    return {formats: [], complete};
   } finally {
-    if (tab?.id != null) { try { await API.tabs.remove(tab.id); } catch (_) {} }
+    try { await API.tabs.remove(tab.id); } catch (_) {}
   }
 }
 
-function searchHooplaFormat(q, targetFormat) {
-  const run = () => searchHooplaFormatInHiddenTab(q, targetFormat);
-  if (targetFormat === "eAudiobook") {
-    const job = hooplaAudiobookTabQueue.then(run, run);
-    hooplaAudiobookTabQueue = job.then(()=>undefined,()=>undefined);
+function searchHooplaFormat(q, format) {
+  const run = () => searchHooplaFormatInTab(q, format);
+  if (format === "eAudiobook") {
+    const job = hooplaAudiobookTabQueue.then(run);
+    hooplaAudiobookTabQueue = job.catch(() => undefined);
     return job;
   }
-  const job = hooplaEbookTabQueue.then(run, run);
-  hooplaEbookTabQueue = job.then(()=>undefined,()=>undefined);
+  const job = hooplaEbookTabQueue.then(run);
+  hooplaEbookTabQueue = job.catch(() => undefined);
   return job;
-}
-
-async function searchHoopla(q) {
-  // These are deliberately concurrent and fully independent. The eBook tab may
-  // finish immediately while the eAudiobook tab keeps polling for the full
-  // timeout, or vice versa.
-  const [ebooks, audiobooks] = await Promise.all([
-    searchHooplaFormat(q, "eBook").catch(() => []),
-    searchHooplaFormat(q, "eAudiobook").catch(() => [])
-  ]);
-  return [...ebooks, ...audiobooks];
-}
-
-async function lookupDigital(q) {
-  const results = [];
-  try { results.push(...await searchLibby(q)); } catch (_) {}
-  try { results.push(...await searchHoopla(q)); } catch (_) {}
-  const unique=[]; const keys=new Set();
-  for (const r of results) {
-    const k=`${r.provider}|${r.format}`;
-    if (keys.has(k)) continue;
-    keys.add(k); unique.push(r);
-  }
-  return unique;
 }
 
 function digitalToFormatRow(d) {
