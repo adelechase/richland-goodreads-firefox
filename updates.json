@@ -2,6 +2,10 @@
   "addons": {
     "richland-goodreads@local": {
       "updates": [
+         {
+          "version": "2.5.3",
+          "update_link": "https://github.com/adelechase/richland-goodreads-firefox/releases/download/v2.5.3/richland-goodreads-firefox-v2.5.3-signed.xpi"
+        },
         {
           "version": "2.5.2",
           "update_link": "https://github.com/adelechase/richland-goodreads-firefox/releases/download/v2.5.2/richland-goodreads-firefox-v2.5.2-signed.xpi"
