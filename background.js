@@ -299,8 +299,7 @@ function absolutePolarisUrl(value, base) {
   if (/^javascript:/i.test(v)) return null;
   try {
     const url = new URL(v, base.endsWith("/") ? base : base + "/");
-    if (!POLARIS_ORIGINS.has(url.origin)) return null;
-    return url.pathname.toLowerCase().startsWith("/polaris/") ? url.href : null;
+    return POLARIS_ORIGINS.has(url.origin) ? url.href : null;
   } catch (_) {
     return null;
   }
@@ -379,8 +378,8 @@ function splitPolarisResultChunks(html) {
 }
 
 function parsePolarisRecords(html, book, base) {
-  const empty = /\bno (?:titles|results|matches|records) (?:were )?found\b|\b0 (?:results|matches)\b|\byour search.*no results\b/i;
-  if (empty.test(stripTags(html))) return [];
+  const wholeText = stripTags(html);
+  if (/no (titles|results|matches) (were )?found|0 results|your search.*no results/i.test(wholeText)) return [];
 
   const records = [];
   for (const el of extractPolarisResultElements(html, book)) {
@@ -448,7 +447,7 @@ async function enrichRecordAvailability(record, base) {
     if (action?.kind === "availability") return 2;
     return 3;
   };
-  const ordered = record.urls.filter(action => rank(action) < 3).sort((a,b) => rank(a) - rank(b));
+  const ordered = [...(record.urls || [])].sort((a,b) => rank(a) - rank(b));
   const tried = new Set();
 
   for (const action of ordered) {
